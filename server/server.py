@@ -68,18 +68,30 @@ async def download_pdf(url: str, save_path: Path) -> None:
 
 async def trigger_cursor_agent(pdf_filename: str) -> None:
     pdf_path = PAPER_DIR / pdf_filename
-    prompt = f"请帮我总结这篇论文 @{pdf_path}"
+    prompt = f"请帮我总结这篇论文 {pdf_path}"
 
-    process = await asyncio.create_subprocess_exec(
-        AGENT_CMD,
-        "-p",
+    cmd_parts = [
+        AGENT_CMD, "-p", "--force", "--trust",
+        "--workspace", str(CURSOR_WORKSPACE),
         prompt,
-        "-d",
-        str(CURSOR_WORKSPACE),
-        cwd=str(CURSOR_WORKSPACE),
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
+    ]
+
+    if sys.platform == "win32":
+        import shlex
+        cmd_str = " ".join(f'"{c}"' if " " in c else c for c in cmd_parts)
+        process = await asyncio.create_subprocess_shell(
+            cmd_str,
+            cwd=str(CURSOR_WORKSPACE),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    else:
+        process = await asyncio.create_subprocess_exec(
+            *cmd_parts,
+            cwd=str(CURSOR_WORKSPACE),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
     stdout, stderr = await process.communicate()
 
     if process.returncode != 0:
