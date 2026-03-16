@@ -29,6 +29,7 @@ PAPER_DIR = Path(config["paper_dir"])
 CURSOR_WORKSPACE = Path(config["cursor_workspace"])
 SERVER_PORT = int(config.get("server_port", 18090))
 AGENT_CMD = config.get("agent_command", "agent")
+AGENT_MODEL = config.get("agent_model", "")
 
 PAPER_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -71,13 +72,20 @@ async def trigger_cursor_agent(pdf_filename: str) -> None:
     prompt = f"请帮我总结这篇论文 {pdf_path}"
 
     cmd_parts = [
-        AGENT_CMD, "-p", "--force", "--trust",
-        "--workspace", str(CURSOR_WORKSPACE),
-        prompt,
+        AGENT_CMD,
+        "-p",
+        "--force",
+        "--trust",
+        "--workspace",
+        str(CURSOR_WORKSPACE),
     ]
+    if AGENT_MODEL:
+        cmd_parts += ["--model", AGENT_MODEL]
+    cmd_parts.append(prompt)
 
     if sys.platform == "win32":
         import shlex
+
         cmd_str = " ".join(f'"{c}"' if " " in c else c for c in cmd_parts)
         process = await asyncio.create_subprocess_shell(
             cmd_str,

@@ -91,8 +91,9 @@ cp config.example.json config.json
 {
   "paper_dir": "你的论文保存目录的绝对路径",
   "cursor_workspace": "你的 Cursor 工作区目录",
-  "server_port": 7890,
-  "agent_command": "agent"
+  "server_port": 18090,
+  "agent_command": "agent",
+  "agent_model": "sonnet-4"
 }
 ```
 
@@ -102,6 +103,7 @@ cp config.example.json config.json
 | `cursor_workspace` | Cursor Agent 的工作目录 | `D:\\Research` |
 | `server_port` | 本地服务端口 | `18090` |
 | `agent_command` | Cursor Agent CLI 命令名 | `agent` |
+| `agent_model` | Agent 使用的模型，留空则用账户默认模型 | `sonnet-4` |
 
 ### 5. 安装 Python 依赖并启动服务
 
