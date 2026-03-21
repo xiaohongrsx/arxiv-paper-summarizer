@@ -1,5 +1,6 @@
 {
 	"paper_dir": "D:\\Papers",
+	"staging_dir": "D:\\Projects\\arxiv-paper-summarizer\\.tmp\\tasks",
 	"cursor_workspace": "D:\\Projects\\my-workspace",
 	"server_port": 18090,
 	"agent_command": "agent",

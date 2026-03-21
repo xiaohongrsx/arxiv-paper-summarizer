@@ -1,39 +1,77 @@
 const DEFAULT_PORT = 18090;
-
-function getApiBase() {
-	return `http://localhost:${DEFAULT_PORT}`;
-}
-
-function toArxivPdfUrl(url) {
-	let pdfUrl = url.replace(/\/abs\//, "/pdf/");
-	if (!pdfUrl.endsWith(".pdf")) {
-		pdfUrl = pdfUrl.replace(/\/?$/, ".pdf");
-	}
-	return pdfUrl;
-}
+const MENU_ID = "summarize-paper";
 
 chrome.runtime.onInstalled.addListener(() => {
-	chrome.contextMenus.create({
-		id: "summarize-paper",
-		title: "📄 用 Cursor 总结这篇论文",
-		documentUrlPatterns: [
-			"*://arxiv.org/pdf/*",
-			"*://arxiv.org/abs/*",
-		],
-	});
+	chrome.contextMenus.create(
+		{
+			id: MENU_ID,
+			title: "用 Cursor 总结这个 PDF",
+			contexts: ["all"],
+		},
+		() => {
+			if (chrome.runtime.lastError) {
+				chrome.contextMenus.update(MENU_ID, {
+					title: "用 Cursor 总结这个 PDF",
+					contexts: ["all"],
+				});
+			}
+		}
+	);
 });
 
-chrome.contextMenus.onClicked.addListener(async (info, tab) => {
-	if (info.menuItemId !== "summarize-paper") return;
+function isPdfUrl(url) {
+	try {
+		const parsed = new URL(url || "");
+		const pathname = decodeURIComponent(parsed.pathname || "").toLowerCase();
+		return pathname.endsWith(".pdf");
+	} catch {
+		return false;
+	}
+}
 
-	const pdfUrl = toArxivPdfUrl(tab.url);
+function resolvePdfUrl(url) {
+	const parsed = new URL(url);
+	parsed.hash = "";
+	return parsed.toString();
+}
+
+async function handleSummarize(pageUrl, tabTitle = "") {
+	if (!isPdfUrl(pageUrl)) {
+		chrome.notifications.create({
+			type: "basic",
+			iconUrl: "icons/icon128.png",
+			title: "不是 PDF 标签页",
+			message: "请在浏览器中打开一个 PDF 链接后再使用此功能",
+		});
+		return;
+	}
+
+	const pdfUrl = resolvePdfUrl(pageUrl);
+	const apiUrl = `http://127.0.0.1:${DEFAULT_PORT}/summarize`;
 
 	try {
-		const resp = await fetch(`${getApiBase()}/summarize`, {
+		const resp = await fetch(apiUrl, {
 			method: "POST",
 			headers: { "Content-Type": "application/json" },
-			body: JSON.stringify({ url: pdfUrl }),
+			body: JSON.stringify({
+				url: pdfUrl,
+				source_url: pdfUrl,
+				tab_title: tabTitle,
+				page_title: tabTitle,
+				source_kind: "direct_pdf",
+			}),
 		});
+
+		if (resp.status === 409) {
+			const err = await resp.json().catch(() => ({}));
+			chrome.notifications.create({
+				type: "basic",
+				iconUrl: "icons/icon128.png",
+				title: "任务已在进行中",
+				message: err.detail || "该论文正在处理中，请勿重复提交",
+			});
+			return;
+		}
 
 		if (!resp.ok) {
 			const err = await resp.json().catch(() => ({}));
@@ -41,22 +79,35 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 		}
 
 		const data = await resp.json();
-
+		const label = data.original_filename || data.filename || data.task_id || "PDF";
 		chrome.notifications.create({
 			type: "basic",
 			iconUrl: "icons/icon128.png",
-			title: "论文总结已启动",
-			message: `已下载 ${data.filename}，Cursor Agent 正在总结...`,
+			title: "PDF 总结已启动",
+			message: `已提交 ${label}，Cursor Agent 正在总结...`,
 		});
 	} catch (err) {
+		const msg = err.message === "Failed to fetch"
+			? "无法连接本地服务，请确保 python server.py 已启动"
+			: err.message;
 		chrome.notifications.create({
 			type: "basic",
 			iconUrl: "icons/icon128.png",
 			title: "出错了",
-			message:
-				err.message === "Failed to fetch"
-					? "无法连接本地服务，请确保 python server.py 已启动"
-					: err.message,
+			message: msg,
 		});
 	}
+}
+
+chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+	if (info.menuItemId !== MENU_ID) return;
+	const pageUrl = info.pageUrl || (tab && tab.url) || "";
+	const tabTitle = (tab && tab.title) || "";
+	await handleSummarize(pageUrl, tabTitle);
+});
+
+chrome.action.onClicked.addListener(async (tab) => {
+	const pageUrl = tab.url || "";
+	const tabTitle = tab.title || "";
+	await handleSummarize(pageUrl, tabTitle);
 });

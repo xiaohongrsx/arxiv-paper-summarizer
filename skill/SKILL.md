@@ -1,11 +1,21 @@
 ---
 name: summarize-paper
-description: 阅读 PDF 学术论文并生成两份中文 Markdown 文档：一份完整翻译、一份结构化提炼笔记。当用户要求总结论文、阅读 paper、翻译论文、生成论文笔记，或提供 PDF 论文文件时使用。生成文档后会将 PDF 也以论文真实标题重命名。
+description: 阅读 PDF 学术论文并生成两份中文 Markdown 文档：一份完整翻译、一份结构化提炼笔记。当用户要求总结论文、阅读 paper、翻译论文、生成论文笔记，或提供 PDF 论文文件时使用。支持默认同目录输出，也支持按论文库三级目录自动归档并回写结果清单。
 ---
 
 # 总结 PDF 论文
 
 ## 工作流程
+
+### Step 0：识别输出模式
+
+先判断用户请求里是否明确给了这两类路径：
+
+- **论文库根目录**：例如 `D:\Tsinghua\thunlp\paper`
+- **结果清单路径**：例如某个 `task_result.json`
+
+如果两者都提供了，进入“**三级归档模式**”；
+如果没有提供，就走“**默认同目录模式**”。
 
 ### Step 1：读取 PDF 并提取论文标题
 
@@ -13,7 +23,10 @@ description: 阅读 PDF 学术论文并生成两份中文 Markdown 文档：一�
 
 ### Step 2：生成两份 Markdown 文档
 
-按照下方两个模板，在原 PDF 同一目录下生成：
+按照下方两个模板生成两份文档。
+
+- 默认同目录模式：放在原 PDF 同一目录下
+- 三级归档模式：放在最终三级目录下
 
 | 文件 | 命名规则 | 内容 |
 |------|---------|------|
@@ -25,6 +38,69 @@ description: 阅读 PDF 学术论文并生成两份中文 Markdown 文档：一�
 ### Step 3：重命名原始 PDF
 
 如果 PDF 文件名不是论文标题（如 `2112.13610v2.pdf`），用 Shell 将其重命名为 `{论文标题}.pdf`。
+
+### Step 4：如果处于三级归档模式，则决定三级目录并移动文件
+
+如果用户提供了论文库根目录，则你必须：
+
+1. 基于论文内容为该论文选择一个**固定三级目录**：`一级/二级/三级`
+2. **优先复用**论文库里现有目录
+3. 只有现有目录明显不合适时，才新建新的三级目录
+4. 把以下三个文件放到同一个最终目录中：
+   - `{论文标题}.pdf`
+   - `{论文标题}.md`
+   - `{论文标题}_summary.md`
+
+#### 三级分类原则
+
+- 一级：大方向，例如 `foundation_models`、`multimodal`、`embodied_ai`、`applications`、`surveys`、`misc`
+- 二级：研究环节或任务类型，例如 `training`、`inference`、`evaluation`、`systems`、`robotics`
+- 三级：更具体的子主题，例如 `alignment_and_sft`、`speculative_decoding`、`representation_learning`
+
+#### 分类要求
+
+- **先看现有目录再决定**，不要无视已有分类体系重新发明一套目录
+- 如果现有目录已经能涵盖，就必须放进去
+- 如果要新建目录，目录名保持**简短、清晰、ASCII、下划线风格**
+- 不要创建两级目录或四级目录，必须是**恰好三级**
+
+#### 当前目录风格参考
+
+优先贴近这类风格：
+
+- `foundation_models/training/alignment_and_sft`
+- `foundation_models/inference/speculative_decoding`
+- `foundation_models/evaluation/benchmarks`
+- `multimodal/video/representation_learning`
+- `applications/science/scientific_reasoning`
+- `surveys/reviews/general`
+
+### Step 5：如果处于三级归档模式，则写结果清单
+
+如果用户提供了 `task_result.json` 路径，则在所有文件归档完成后，必须额外写出一个 UTF-8 JSON 文件。
+
+JSON 至少包含这些字段：
+
+```json
+{
+  "task_id": "任务ID",
+  "final_relative_dir": "foundation_models/training/alignment_and_sft",
+  "pdf_filename": "论文标题.pdf",
+  "translation_filename": "论文标题.md",
+  "summary_filename": "论文标题_summary.md",
+  "markdown_files": [
+    "论文标题.md",
+    "论文标题_summary.md"
+  ]
+}
+```
+
+要求：
+
+- `final_relative_dir` 必须是**相对于论文库根目录**的路径
+- 路径必须是**三级**
+- `markdown_files` 中列出最终目录中的 Markdown 文件名
+- 清单必须在**所有文件最终落盘之后**再写
 
 ---
 
@@ -156,4 +232,9 @@ description: 阅读 PDF 学术论文并生成两份中文 Markdown 文档：一�
 - 提炼版：`{论文英文标题}_summary.md`
 - PDF 重命名为：`{论文英文标题}.pdf`
 - 文件名中 Windows 不允许的字符做如下替换：`: → ：`、`? → ？`、`" → "`、`< → ＜`、`> → ＞`、`| → ｜`、`* → ＊`
-- 三个文件放在同一目录下
+- 无论哪种模式，三个文件都必须放在同一目录下
+
+### 模式要求
+
+- 默认同目录模式：在原 PDF 同一目录中完成重命名和文档生成
+- 三级归档模式：最终目录必须是论文库中的三级目录，并写出结果清单

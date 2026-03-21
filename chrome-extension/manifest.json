@@ -1,16 +1,24 @@
 {
 	"manifest_version": 3,
-	"name": "Arxiv Paper Summarizer",
-	"version": "1.0.0",
-	"description": "Right-click on arxiv papers to automatically download and summarize with Cursor AI",
+	"name": "PDF Paper Summarizer",
+	"version": "1.1.0",
+	"description": "Summarize the currently opened PDF with Cursor AI and save it into your local paper library",
 	"permissions": [
 		"contextMenus",
 		"activeTab",
 		"notifications"
 	],
 	"host_permissions": [
-		"http://localhost:18090/*"
+		"http://127.0.0.1:18090/*"
 	],
+	"action": {
+		"default_icon": {
+			"16": "icons/icon16.png",
+			"48": "icons/icon48.png",
+			"128": "icons/icon128.png"
+		},
+		"default_title": "总结当前 PDF"
+	},
 	"background": {
 		"service_worker": "background.js"
 	},
