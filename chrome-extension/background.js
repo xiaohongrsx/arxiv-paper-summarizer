@@ -19,11 +19,19 @@ chrome.runtime.onInstalled.addListener(() => {
 	);
 });
 
+function isArxivPdfPath(hostname, pathname) {
+	const host = (hostname || "").toLowerCase();
+	if (host !== "arxiv.org" && !host.endsWith(".arxiv.org")) {
+		return false;
+	}
+	return /^\/pdf\/[^/]+(?:\.pdf)?$/.test(pathname);
+}
+
 function isPdfUrl(url) {
 	try {
 		const parsed = new URL(url || "");
 		const pathname = decodeURIComponent(parsed.pathname || "").toLowerCase();
-		return pathname.endsWith(".pdf");
+		return pathname.endsWith(".pdf") || isArxivPdfPath(parsed.hostname, pathname);
 	} catch {
 		return false;
 	}
@@ -35,18 +43,28 @@ function resolvePdfUrl(url) {
 	return parsed.toString();
 }
 
+function detectSourceKind(url) {
+	try {
+		const parsed = new URL(url || "");
+		return parsed.protocol === "file:" ? "local_pdf" : "direct_pdf";
+	} catch {
+		return "direct_pdf";
+	}
+}
+
 async function handleSummarize(pageUrl, tabTitle = "") {
 	if (!isPdfUrl(pageUrl)) {
 		chrome.notifications.create({
 			type: "basic",
 			iconUrl: "icons/icon128.png",
 			title: "不是 PDF 标签页",
-			message: "请在浏览器中打开一个 PDF 链接后再使用此功能",
+			message: "请在浏览器中打开一个 PDF 标签页；若是本地 file:/// PDF，请先允许扩展访问文件网址",
 		});
 		return;
 	}
 
 	const pdfUrl = resolvePdfUrl(pageUrl);
+	const sourceKind = detectSourceKind(pdfUrl);
 	const apiUrl = `http://127.0.0.1:${DEFAULT_PORT}/summarize`;
 
 	try {
@@ -58,7 +76,7 @@ async function handleSummarize(pageUrl, tabTitle = "") {
 				source_url: pdfUrl,
 				tab_title: tabTitle,
 				page_title: tabTitle,
-				source_kind: "direct_pdf",
+				source_kind: sourceKind,
 			}),
 		});
 

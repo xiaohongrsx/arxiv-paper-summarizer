@@ -2,18 +2,23 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import time
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from urllib.parse import unquote, urlparse
+
+from contextlib import asynccontextmanager
 
 import httpx
 import uvicorn
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
+from urllib.request import url2pathname
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = REPO_ROOT / "config.json"
@@ -39,12 +44,20 @@ SERVER_PORT = int(config.get("server_port", 18090))
 AGENT_CMD = config.get("agent_command", "agent")
 AGENT_MODEL = config.get("agent_model", "")
 AGENT_PROXY = config.get("agent_proxy", "")
+AGENT_TIMEOUT = int(config.get("agent_timeout", 1800))
 STAGING_DIR = Path(config.get("staging_dir", str(DEFAULT_STAGING_DIR)))
 
 PAPER_DIR.mkdir(parents=True, exist_ok=True)
 STAGING_DIR.mkdir(parents=True, exist_ok=True)
 
-app = FastAPI(title="PDF Paper Summarizer")
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    asyncio.create_task(dashboard())
+    yield
+
+
+app = FastAPI(title="PDF Paper Summarizer", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -55,7 +68,7 @@ app.add_middleware(
 tasks: dict[str, dict] = {}
 agent_stats: dict[str, dict] = {}
 HISTORY_PATH = PAPER_DIR / "history.json"
-_dash_prev_line_len = 0
+_dash_prev_line_count = 0
 
 
 class SummarizeRequest(BaseModel):
@@ -131,17 +144,136 @@ def resolve_source_url(req: SummarizeRequest) -> str:
     if not source_url:
         raise HTTPException(status_code=400, detail="Missing source_url")
     parsed = urlparse(source_url)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        raise HTTPException(
-            status_code=400, detail="source_url must be a valid http(s) URL"
-        )
-    return source_url
+    if parsed.scheme in {"http", "https"} and parsed.netloc:
+        return source_url
+    if parsed.scheme == "file" and (parsed.path or parsed.netloc):
+        return source_url
+    raise HTTPException(
+        status_code=400,
+        detail="source_url must be a valid http(s) URL or file:// URL",
+    )
+
+
+def file_url_to_path(source_url: str) -> Path:
+    parsed = urlparse(source_url)
+    if parsed.scheme != "file":
+        raise RuntimeError("source_url is not a file:// URL")
+
+    raw_path = parsed.path or ""
+    if parsed.netloc and parsed.netloc.lower() != "localhost":
+        raw_path = f"//{parsed.netloc}{raw_path}"
+
+    if sys.platform == "win32":
+        local_path = Path(url2pathname(unquote(raw_path)))
+    else:
+        local_path = Path(unquote(raw_path))
+
+    return local_path
+
+
+def validate_local_pdf_path(local_path: Path) -> None:
+    if not local_path.exists():
+        raise RuntimeError(f"Local PDF not found: {local_path}")
+    if not local_path.is_file():
+        raise RuntimeError(f"Local PDF path is not a file: {local_path}")
+
+    try:
+        with open(local_path, "rb") as f:
+            header = f.read(1024)
+    except OSError as exc:
+        raise RuntimeError(f"Failed to read local PDF: {exc}")
+
+    if b"%PDF" not in header:
+        raise RuntimeError(f"Local file is not a PDF: {local_path}")
 
 
 def detect_original_filename(source_url: str) -> str:
     parsed = urlparse(source_url)
     candidate = Path(unquote(parsed.path)).name
     return sanitize_filename(candidate or "downloaded.pdf")
+
+
+def extract_arxiv_id(url: str) -> str:
+    m = re.search(r"arxiv\.org/(?:abs|pdf)/(\d{4}\.\d{4,5})(?:v\d+)?", url)
+    return m.group(1) if m else ""
+
+
+def build_title_key(text: str) -> str:
+    normalized = unquote(text or "").strip()
+    if not normalized:
+        return ""
+    lower = normalized.lower()
+    if lower.endswith(".pdf") or lower.endswith(".md"):
+        normalized = Path(normalized).stem
+        lower = normalized.lower()
+    if lower.endswith("_summary"):
+        normalized = normalized[: -len("_summary")]
+    normalized = normalized.translate(
+        str.maketrans(
+            {
+                "：": ":",
+                "？": "?",
+                "＜": "<",
+                "＞": ">",
+                "｜": "|",
+                "＊": "*",
+                "“": '"',
+                "”": '"',
+            }
+        )
+    )
+    return slugify(normalized)
+
+
+def find_existing_triplet(candidate_names: list[str]) -> dict | None:
+    candidate_keys = {
+        build_title_key(name) for name in candidate_names if build_title_key(name)
+    }
+    if not candidate_keys:
+        return None
+
+    for pdf_path in PAPER_DIR.rglob("*.pdf"):
+        pdf_key = build_title_key(pdf_path.stem)
+        if pdf_key not in candidate_keys:
+            continue
+
+        translation_path = pdf_path.with_suffix(".md")
+        summary_path = pdf_path.with_name(f"{pdf_path.stem}_summary.md")
+        if not (translation_path.exists() and summary_path.exists()):
+            continue
+
+        rel_dir = str(pdf_path.parent.relative_to(PAPER_DIR)).replace("\\", "/")
+        final_pdf_path = str(Path(rel_dir) / pdf_path.name).replace("\\", "/")
+        return {
+            "filename": pdf_path.name,
+            "final_relative_dir": rel_dir,
+            "final_pdf_path": final_pdf_path,
+            "final_markdown_paths": [
+                str(Path(rel_dir) / translation_path.name).replace("\\", "/"),
+                str(Path(rel_dir) / summary_path.name).replace("\\", "/"),
+            ],
+        }
+
+    return None
+
+
+async def fetch_arxiv_title(arxiv_id: str) -> str:
+    if not arxiv_id:
+        return ""
+    api_url = f"https://export.arxiv.org/api/query?id_list={arxiv_id}"
+    try:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=10.0) as client:
+            resp = await client.get(api_url)
+            resp.raise_for_status()
+        ns = {"atom": "http://www.w3.org/2005/Atom"}
+        entry = ET.fromstring(resp.text).find("atom:entry", ns)
+        if entry is not None:
+            title_el = entry.find("atom:title", ns)
+            if title_el is not None and title_el.text:
+                return " ".join(title_el.text.split())
+    except Exception:
+        pass
+    return ""
 
 
 def format_size(n: int) -> str:
@@ -212,6 +344,8 @@ def task_public_view(task_id: str, info: dict) -> dict:
         "status_url": build_status_link(task_id),
         "bytes_received": st.get("bytes", 0),
         "elapsed": time.time() - st.get("start_time", time.time()),
+        "output_tail": st.get("output_tail", ""),
+        "log_path": st.get("log_path", ""),
     }
 
 
@@ -260,19 +394,26 @@ async def download_pdf(url: str, save_path: Path) -> None:
     save_path.write_bytes(content)
 
 
+def copy_local_pdf(source_url: str, save_path: Path) -> None:
+    local_path = file_url_to_path(source_url)
+    validate_local_pdf_path(local_path)
+    shutil.copy2(local_path, save_path)
+
+
+async def stage_pdf_source(source_url: str, save_path: Path) -> None:
+    parsed = urlparse(source_url)
+    if parsed.scheme == "file":
+        await asyncio.to_thread(copy_local_pdf, source_url, save_path)
+        return
+    await download_pdf(source_url, save_path)
+
+
 def build_agent_prompt(task_id: str, pdf_path: Path, task_result_path: Path) -> str:
     parts = [
-        f"请帮我总结这篇论文 {pdf_path}。",
-        f"这是一个来自浏览器直接 PDF 标签页的总结任务，论文库根目录是 {PAPER_DIR}。",
-        "请根据论文内容决定最终的三级目录（一级/二级/三级）；优先复用现有目录，不合适再新建合适的三级目录。",
-        "最终的 PDF、翻译版 Markdown、提炼版 Markdown 必须放在同一个最终目录中。",
-        "如果当前 PDF 文件名不是论文真实标题，请先重命名为真实标题；Windows 非法字符按既有规则替换。",
-        f"完成后请把一个 UTF-8 编码的 JSON 结果文件写到 {task_result_path}。",
-        (
-            "JSON 必须至少包含这些字段："
-            " task_id, final_relative_dir, pdf_filename, translation_filename, summary_filename, markdown_files。"
-        ),
-        "final_relative_dir 必须是相对于论文库根目录的三级相对路径，不要写绝对路径。",
+        f"请总结论文 {pdf_path}，论文库根目录 {PAPER_DIR}，"
+        f"结果清单写到 {task_result_path}（task_id 填 {task_id}）。",
+        f"决定目录时逐级 ls {PAPER_DIR}，优先复用现有目录。",
+        "不要列计划，直接按 SKILL 步骤执行。",
     ]
     return " ".join(parts)
 
@@ -283,9 +424,17 @@ def append_output_tail(task_id: str, chunk: bytes) -> None:
         return
     decoded = chunk.decode("utf-8", errors="replace")
     stats["output_tail"] = (stats.get("output_tail", "") + decoded)[-4000:]
+    log_path = stats.get("log_path")
+    if log_path:
+        try:
+            with open(log_path, "a", encoding="utf-8", errors="replace") as f:
+                f.write(decoded)
+        except OSError:
+            pass
 
 
 async def read_stream(task_id: str, stream):
+    buf = b""
     while True:
         chunk = await stream.read(4096)
         if not chunk:
@@ -295,6 +444,18 @@ async def read_stream(task_id: str, stream):
             stats["bytes"] += len(chunk)
             stats["last_active"] = time.time()
         append_output_tail(task_id, chunk)
+        buf += chunk
+        while b"\n" in buf:
+            line, buf = buf.split(b"\n", 1)
+            if not line.strip():
+                continue
+            try:
+                obj = json.loads(line)
+                sid = obj.get("session_id", "")
+                if sid and stats and not stats.get("chat_id"):
+                    stats["chat_id"] = sid
+            except (json.JSONDecodeError, AttributeError):
+                pass
 
 
 async def wait_for_result_manifest(task_result_path: Path) -> dict:
@@ -352,21 +513,23 @@ def validate_task_result(task_result: dict) -> dict:
 
 
 async def run_agent_process(task_id: str, prompt: str) -> tuple[int, str]:
+    stats = agent_stats.setdefault(task_id, {})
+    stats["output_tail"] = ""
+    stats["model_attempt"] = AGENT_MODEL or "default"
+
     cmd_parts = [
         AGENT_CMD,
         "-p",
         "--force",
         "--trust",
+        "--output-format",
+        "stream-json",
         "--workspace",
         str(CURSOR_WORKSPACE),
     ]
     if AGENT_MODEL:
         cmd_parts += ["--model", AGENT_MODEL]
     cmd_parts.append(prompt)
-
-    stats = agent_stats.setdefault(task_id, {})
-    stats["output_tail"] = ""
-    stats["model_attempt"] = AGENT_MODEL or "default"
 
     env = dict(os.environ)
     if AGENT_PROXY:
@@ -395,8 +558,24 @@ async def run_agent_process(task_id: str, prompt: str) -> tuple[int, str]:
 
     stdout_task = asyncio.create_task(read_stream(task_id, process.stdout))
     stderr_task = asyncio.create_task(read_stream(task_id, process.stderr))
-    await process.wait()
-    await asyncio.gather(stdout_task, stderr_task)
+
+    timed_out = False
+    try:
+        await asyncio.wait_for(process.wait(), timeout=AGENT_TIMEOUT)
+    except asyncio.TimeoutError:
+        timed_out = True
+        try:
+            process.kill()
+        except OSError:
+            pass
+        await process.wait()
+
+    await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
+
+    if timed_out:
+        raise RuntimeError(
+            f"Agent process timed out after {format_time(AGENT_TIMEOUT)}"
+        )
     return process.returncode, " ".join(stats.get("output_tail", "").split())
 
 
@@ -407,69 +586,133 @@ async def trigger_cursor_agent(
         task_result_path.unlink()
 
     prompt = build_agent_prompt(task_id, pdf_path, task_result_path)
-    returncode, tail = await run_agent_process(task_id, prompt)
 
-    if returncode != 0:
-        if tail:
-            raise RuntimeError(f"Agent exited with code {returncode}: {tail[-500:]}")
-        raise RuntimeError(f"Agent exited with code {returncode}")
+    process_error: str | None = None
+    try:
+        returncode, tail = await run_agent_process(task_id, prompt)
+        if returncode != 0:
+            process_error = (
+                f"Agent exited with code {returncode}: {tail[-500:]}"
+                if tail
+                else f"Agent exited with code {returncode}"
+            )
+    except RuntimeError as exc:
+        process_error = str(exc)
 
-    task_result = await wait_for_result_manifest(task_result_path)
+    task_result = None
+    for _ in range(15):
+        if task_result_path.exists():
+            try:
+                with open(task_result_path, encoding="utf-8") as f:
+                    task_result = json.load(f)
+                break
+            except Exception:
+                pass
+        await asyncio.sleep(0.5)
 
-    agent_error = task_result.get("error") or ""
-    agent_status = task_result.get("status", "")
-    if agent_error or agent_status == "failed":
-        raise RuntimeError(agent_error or "Agent reported failure in task_result.json")
+    if task_result:
+        agent_error = task_result.get("error") or ""
+        agent_status = task_result.get("status", "")
+        if agent_error or agent_status == "failed":
+            raise RuntimeError(
+                agent_error or "Agent reported failure in task_result.json"
+            )
+        return validate_task_result(task_result)
 
-    return validate_task_result(task_result)
+    raise RuntimeError(
+        process_error or "Agent finished but did not write task_result.json"
+    )
 
 
-def clear_dashboard_line():
-    global _dash_prev_line_len
-    if _dash_prev_line_len <= 0:
+def clear_dashboard():
+    global _dash_prev_line_count
+    if _dash_prev_line_count <= 0:
         return
-    sys.stdout.write("\r" + (" " * _dash_prev_line_len) + "\r")
+    if _dash_prev_line_count > 1:
+        sys.stdout.write(f"\033[{_dash_prev_line_count - 1}A")
+    sys.stdout.write("\r\033[J")
     sys.stdout.flush()
-    _dash_prev_line_len = 0
+    _dash_prev_line_count = 0
 
 
-def render_dashboard_line(line: str):
-    global _dash_prev_line_len
+def render_dashboard(lines: list[str]):
+    global _dash_prev_line_count
+    if not lines:
+        clear_dashboard()
+        return
     width = shutil.get_terminal_size((160, 20)).columns
-    if width > 4 and len(line) >= width:
-        line = line[: width - 1] + "…"
-    padding = max(_dash_prev_line_len - len(line), 0)
-    sys.stdout.write("\r" + line + (" " * padding))
+    if _dash_prev_line_count > 1:
+        sys.stdout.write(f"\033[{_dash_prev_line_count - 1}A")
+    sys.stdout.write("\r")
+    for i, line in enumerate(lines):
+        if width > 4 and len(line) >= width:
+            line = line[: width - 1] + "…"
+        sys.stdout.write(line + "\033[K")
+        if i < len(lines) - 1:
+            sys.stdout.write("\n")
+    extra = max(_dash_prev_line_count - len(lines), 0)
+    for _ in range(extra):
+        sys.stdout.write("\n\033[K")
+    if extra > 0:
+        sys.stdout.write(f"\033[{extra}A")
     sys.stdout.flush()
-    _dash_prev_line_len = len(line)
+    _dash_prev_line_count = len(lines)
 
 
-def build_task_segment(task_id: str, info: dict, tick: int) -> str:
+def build_resume_command(session_id: str) -> str:
+    if not session_id:
+        return "cmd: (waiting for session_id...)"
+    return f'cmd: agent --resume={session_id} --workspace "{CURSOR_WORKSPACE}"'
+
+
+def build_watch_command(task_id: str) -> str:
+    return f'watch: irm "{build_status_link(task_id)}" | ConvertTo-Json -Depth 6'
+
+
+def build_task_segment(task_id: str, info: dict, tick: int) -> list[str]:
     status = info["status"]
     st = agent_stats.get(task_id, {})
     start = st.get("start_time", time.time())
     elapsed = format_time(time.time() - start)
-    host = shorten(info.get("source_host", "-"), 18)
-    title = shorten(info.get("display_title") or info.get("filename", task_id), 28)
+    title = shorten(info.get("display_title") or info.get("filename", task_id), 48)
+    source_id = extract_arxiv_id(info.get("source_url", "")) or task_id
+    spinner = SPINNER[tick % len(SPINNER)]
+    link = build_status_link(task_id)
+    session_id = st.get("chat_id", "")
+    command = build_resume_command(session_id)
+    watch_command = build_watch_command(task_id)
 
     if status == "downloading":
-        spinner = SPINNER[tick % len(SPINNER)]
-        return f"{spinner} {shorten(task_id, 18)} {host} {title} downloading {elapsed}"
+        return [
+            f" {spinner} id:{source_id} {title}",
+            f"   status:downloading elapsed:{elapsed} {link}",
+            f"   {command}",
+            f"   {watch_command}",
+        ]
 
     recv = format_size(st.get("bytes", 0))
     ago = time.time() - st.get("last_active", start)
-    activity = "● active" if ago < 3 else f"○ {format_time(ago)} ago"
-    spinner = SPINNER[tick % len(SPINNER)]
-    return f"{spinner} {shorten(task_id, 18)} {host} {title} {recv} {activity}"
+    dot = "●" if ago < 3 else "○"
+    activity = "active" if ago < 3 else "idle"
+    return [
+        f" {spinner} id:{source_id} {title}",
+        f"   status:{status} {dot}{activity} recv:{recv} elapsed:{elapsed} {link}",
+        f"   {command}",
+        f"   {watch_command}",
+    ]
 
 
 def build_terminal_event_line(task_id: str, info: dict) -> str:
-    base = f"{info['status'].upper()} {shorten(task_id, 18)} {shorten(info.get('source_host', '-'), 18)}"
+    title = shorten(info.get("display_title") or info.get("filename", task_id), 36)
+    link = build_status_link(info.get("task_id", ""))
     if info["status"] == "completed":
         target = info.get("final_relative_dir") or info.get("filename", "")
-        return f"✓ {base} -> {target} | {build_status_link(task_id)}"
-    error = shorten(info.get("error", "FAILED"), 120)
-    return f"✗ {base} {error} | {build_status_link(task_id)}"
+        return f"  ✓ {title}  ->  {target}  {link}"
+    if info["status"] == "skipped":
+        target = info.get("final_relative_dir") or ""
+        return f"  ⬡ {title}  已翻译  {target}"
+    error = shorten(info.get("error", "FAILED"), 80)
+    return f"  ✗ {title}  {error}  {link}"
 
 
 async def dashboard():
@@ -481,46 +724,105 @@ async def dashboard():
         if not tasks:
             continue
 
-        active_segments = []
+        active_lines = []
         finished_lines = []
         for task_id, info in list(tasks.items()):
             status = info["status"]
             if status in {"downloading", "running"}:
-                active_segments.append(build_task_segment(task_id, info, tick))
-            elif status in {"completed", "failed"} and not info.get(
+                active_lines.extend(build_task_segment(task_id, info, tick))
+            elif status in {"completed", "failed", "skipped"} and not info.get(
                 "_dashboard_announced"
             ):
                 finished_lines.append(build_terminal_event_line(task_id, info))
                 info["_dashboard_announced"] = True
 
         if finished_lines:
-            clear_dashboard_line()
+            clear_dashboard()
             for line in finished_lines:
                 print(line)
 
-        if active_segments:
-            render_dashboard_line(" | ".join(active_segments))
+        if active_lines:
+            render_dashboard(active_lines)
         else:
-            clear_dashboard_line()
-
-
-@app.on_event("startup")
-async def startup_event():
-    asyncio.create_task(dashboard())
+            clear_dashboard()
 
 
 @app.post("/summarize")
 async def summarize(req: SummarizeRequest):
     source_url = resolve_source_url(req)
-    source_host = urlparse(source_url).netloc
+    parsed_source = urlparse(source_url)
+    source_host = parsed_source.netloc or (
+        "local" if parsed_source.scheme == "file" else ""
+    )
     original_filename = detect_original_filename(source_url)
     task_id = build_task_id(source_url)
     display_title = (req.page_title or req.tab_title or original_filename).strip()
+
+    arxiv_id = extract_arxiv_id(source_url)
+    if arxiv_id and len(display_title) < 25:
+        fetched = await fetch_arxiv_title(arxiv_id)
+        if fetched:
+            display_title = fetched
 
     if task_id in tasks and tasks[task_id]["status"] in ("downloading", "running"):
         raise HTTPException(
             status_code=409,
             detail=f"任务 {task_id} 已在处理中，请勿重复提交",
+        )
+
+    history = load_history()
+    existing = history.get(task_id)
+    if not existing and arxiv_id:
+        for entry in history.values():
+            entry_url = entry.get("source_url") or entry.get("url", "")
+            if extract_arxiv_id(entry_url) == arxiv_id:
+                existing = entry
+                break
+    if existing and existing.get("status") == "completed":
+        final_dir = existing.get("final_relative_dir", "")
+        pdf_name = existing.get("filename", "")
+        tasks[task_id] = {
+            "status": "skipped",
+            "task_id": task_id,
+            "filename": pdf_name,
+            "original_filename": original_filename,
+            "source_url": source_url,
+            "source_host": source_host,
+            "source_kind": req.source_kind,
+            "display_title": display_title,
+            "final_relative_dir": final_dir,
+            "final_pdf_path": existing.get("final_pdf_path", ""),
+            "final_markdown_paths": existing.get("final_markdown_paths", []),
+            "error": "",
+        }
+        raise HTTPException(
+            status_code=409,
+            detail=f"该论文已翻译完成，位于 {final_dir}/{pdf_name}",
+        )
+
+    existing_triplet = find_existing_triplet(
+        [display_title, original_filename, Path(original_filename).stem]
+    )
+    if existing_triplet:
+        final_dir = existing_triplet["final_relative_dir"]
+        pdf_name = existing_triplet["filename"]
+        tasks[task_id] = {
+            "status": "skipped",
+            "task_id": task_id,
+            "filename": pdf_name,
+            "original_filename": original_filename,
+            "source_url": source_url,
+            "source_host": source_host,
+            "source_kind": req.source_kind,
+            "display_title": display_title,
+            "final_relative_dir": final_dir,
+            "final_pdf_path": existing_triplet["final_pdf_path"],
+            "final_markdown_paths": existing_triplet["final_markdown_paths"],
+            "error": "",
+        }
+        raise HTTPException(
+            status_code=409,
+            detail=f"该论文已翻译完成，位于 {final_dir}/{pdf_name}",
         )
 
     task_dir = STAGING_DIR / task_id
@@ -531,8 +833,14 @@ async def summarize(req: SummarizeRequest):
     staging_pdf = task_dir / original_filename
     task_result_path = task_dir / "task_result.json"
 
+    log_path = str(task_dir / "agent_output.log")
     now = time.time()
-    agent_stats[task_id] = {"bytes": 0, "last_active": now, "start_time": now}
+    agent_stats[task_id] = {
+        "bytes": 0,
+        "last_active": now,
+        "start_time": now,
+        "log_path": log_path,
+    }
     tasks[task_id] = {
         "status": "downloading",
         "task_id": task_id,
@@ -566,12 +874,12 @@ async def summarize(req: SummarizeRequest):
     )
 
     try:
-        await download_pdf(source_url, staging_pdf)
+        await stage_pdf_source(source_url, staging_pdf)
     except Exception as exc:
         tasks[task_id]["status"] = "failed"
         tasks[task_id]["error"] = str(exc)
         save_history_entry(task_id, status="failed", error=str(exc))
-        raise HTTPException(status_code=500, detail=f"PDF download failed: {exc}")
+        raise HTTPException(status_code=500, detail=f"PDF staging failed: {exc}")
 
     tasks[task_id]["status"] = "running"
     agent_stats[task_id]["last_active"] = time.time()
@@ -633,6 +941,67 @@ async def get_history():
         entry.setdefault("task_id", task_id)
         entry.setdefault("status_url", build_status_link(task_id))
     return history
+
+
+@app.post("/retry/{task_id}")
+async def retry_task(task_id: str):
+    task_dir = STAGING_DIR / task_id
+    task_result_path = task_dir / "task_result.json"
+
+    if not task_dir.exists():
+        raise HTTPException(
+            status_code=404, detail=f"Task directory not found: {task_dir}"
+        )
+
+    if not task_result_path.exists():
+        raise HTTPException(
+            status_code=404,
+            detail="task_result.json not found — agent may not have finished writing it",
+        )
+
+    try:
+        with open(task_result_path, encoding="utf-8") as f:
+            task_result = json.load(f)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500, detail=f"Failed to parse task_result.json: {exc}"
+        )
+
+    agent_error = task_result.get("error") or ""
+    agent_status = task_result.get("status", "")
+    if agent_error or agent_status == "failed":
+        msg = agent_error or "Agent reported failure in task_result.json"
+        if task_id in tasks:
+            tasks[task_id]["status"] = "failed"
+            tasks[task_id]["error"] = msg
+        save_history_entry(task_id, status="failed", error=msg)
+        raise HTTPException(status_code=500, detail=msg)
+
+    try:
+        result = validate_task_result(task_result)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Validation failed: {exc}")
+
+    if task_id in tasks:
+        tasks[task_id]["status"] = "completed"
+        tasks[task_id]["filename"] = result["pdf_filename"]
+        tasks[task_id]["final_relative_dir"] = result["final_relative_dir"]
+        tasks[task_id]["final_pdf_path"] = result["final_pdf_path"]
+        tasks[task_id]["final_markdown_paths"] = result["final_markdown_paths"]
+        tasks[task_id].pop("_dashboard_announced", None)
+    save_history_entry(
+        task_id,
+        status="completed",
+        filename=result["pdf_filename"],
+        final_relative_dir=result["final_relative_dir"],
+        final_pdf_path=result["final_pdf_path"],
+        final_markdown_paths=result["final_markdown_paths"],
+    )
+    return {
+        "message": "Task recovered successfully",
+        "task_id": task_id,
+        **result,
+    }
 
 
 @app.get("/health")

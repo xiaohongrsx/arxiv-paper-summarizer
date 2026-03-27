@@ -1,11 +1,12 @@
 # PDF Paper Summarizer
 
-在浏览器里打开一个 **PDF 标签页**，右键一点，就能把 PDF 下载到本地，调用 Cursor Agent 生成中文翻译与结构化笔记，并把三份文件自动归档到你的 `paper` 三级目录中。
+在浏览器里打开一个 **PDF 标签页**，右键一点，就能把 PDF 暂存到本地，调用 Cursor Agent 生成中文翻译与结构化笔记，并把三份文件自动归档到你的 `paper` 三级目录中。
 
 当前版本支持：
 
 - arXiv 的直接 PDF 标签页
 - 任意网站的直接 PDF 标签页
+- 本地 `file:///...pdf` PDF 标签页（需开启扩展的文件网址访问权限）
 
 当前版本**不**支持：
 
@@ -15,7 +16,7 @@
 ## 功能
 
 - **一键触发**：在当前 PDF 标签页右键，点击 **"用 Cursor 总结这个 PDF"**
-- **自动下载**：本地服务下载 PDF 到 staging 目录
+- **自动暂存**：远程 PDF 自动下载到 staging 目录，本地 PDF 自动复制到 staging 目录
 - **AI 总结**：通过 Cursor Agent CLI 调用 `summarize-paper` skill
 - **自动归档**：Agent 基于论文内容把 PDF、翻译版、提炼版一起归入 `paper/一级/二级/三级`
 - **自动重命名**：如果原始文件名不是论文标题，自动重命名为真实标题
@@ -27,7 +28,7 @@
 Chrome 扩展 (当前 PDF 标签页)
     ↓ HTTP POST
 本地 Python 服务 (localhost:18090)
-    ↓ 下载 PDF → staging 目录
+    ↓ 下载或复制 PDF → staging 目录
     ↓ 调用 Cursor Agent CLI
 Cursor AI (summarize-paper skill)
     ↓ 读取论文内容
@@ -155,11 +156,12 @@ Listening on  http://127.0.0.1:18090
 2. 开启 **开发者模式**
 3. 点击 **加载已解压的扩展程序**
 4. 选择本仓库的 `chrome-extension/` 目录
+5. 如果你要处理本地 `file:///...pdf`，在扩展详情页开启 **允许访问文件网址**（Allow access to file URLs）
 
 ## 使用方法
 
 1. 确保本地 Python 服务正在运行
-2. 在浏览器中打开一个**直接 PDF URL** 的标签页
+2. 在浏览器中打开一个**直接 PDF URL** 标签页，或一个本地 `file:///...pdf` 标签页
 3. 右键，点击 **"用 Cursor 总结这个 PDF"**
 4. 浏览器会提示任务已启动
 5. 等待 Cursor Agent 完成后，文件会进入你的 `paper/一级/二级/三级` 目录
@@ -244,7 +246,9 @@ arxiv-paper-summarizer/
 
 **Q: 点击后提示"不是 PDF 标签页"？**
 
-当前版本只支持**直接 PDF URL** 标签页。如果你打开的是论文落地页、摘要页、或网页里嵌入 PDF 的页面，还不能自动解析。
+当前版本只支持**直接 PDF URL** 标签页和本地 `file:///...pdf` 标签页。如果你打开的是论文落地页、摘要页、或网页里嵌入 PDF 的页面，还不能自动解析。
+
+如果你打开的是本地 PDF，但仍然无法识别，请到扩展详情页开启 **允许访问文件网址**（Allow access to file URLs）。
 
 **Q: 点击后提示"无法连接本地服务"？**
 
@@ -260,6 +264,10 @@ arxiv-paper-summarizer/
 **Q: 还支持 arXiv 吗？**
 
 支持，但要打开的是 **arXiv 的 PDF 标签页**，不是 `abs` 摘要页。
+
+**Q: 本地 Downloads 里的 PDF 可以直接处理吗？**
+
+可以。直接在浏览器里打开本地 `file:///C:/...pdf` 后触发即可。服务会把该文件复制到 staging 目录，再走后续翻译和归档流程。
 
 **Q: 可以让服务开机自启吗？**
 
